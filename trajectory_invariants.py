@@ -90,6 +90,7 @@ value wearing three different clothes.
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 import math
+import warnings
 
 
 @dataclass
@@ -229,7 +230,27 @@ def run_path_ctx(config) -> Dict[str, Any]:
         'opening_mortgage_balance': (config.mortgage_balance
                                      if config.house_value > 0 else None),
         'principal_sale': getattr(config, 'principal_sale', None),
+        # Issue #894 review: this block IS objective.objective_cfg's block, taken
+        # from its ONE emitter rather than re-listed here. A hand-copied list
+        # drifted on the first attempt -- it carried the two RESP terms and
+        # dropped `capital_gains_inclusion`, which objective.py:331 then read at
+        # its 0.50 default -- so the estate check priced a terminal unrealized
+        # gain at the DEFAULT rate instead of the contract's. Any key added to
+        # the emitter lands here for free (DP#9: one spelling, not a mirror).
+        'assumptions': _objective_assumptions(config),
     }
+
+
+def _objective_assumptions(config) -> Dict[str, Any]:
+    """``objective.objective_cfg(config)['assumptions']`` -- DP#25 lazy import.
+
+    ``objective`` is the simulation/optimization layer and this module is the
+    data-contract layer's consumer, so the import is made at call time, exactly
+    as the estate check itself imports ``compute_after_tax_estate``.
+    """
+    from objective import objective_cfg
+
+    return objective_cfg(config)['assumptions']
 
 
 def assert_run_invariants(results: List[Any], config) -> None:
@@ -960,7 +981,9 @@ def check_estate_le_pretax_balance_sheet(results, ctx):
     ``objective.objective_cfg`` assumptions block) carries the RESP EAP rates
     the estate prices a terminal RESP with (#489). Without both rates the check is a
     no-op for a trajectory that holds an RESP: the RESP's tax cannot be priced,
-    and pricing it at $0 would check a different estate.
+    and pricing it at $0 would check a different estate. That skip is ANNOUNCED
+    (a warning naming this check and the missing keys, #894 review), never a
+    silent empty verdict.
     """
     house_value = ctx.get('house_value')
     if house_value is None:
@@ -974,7 +997,25 @@ def check_estate_le_pretax_balance_sheet(results, ctx):
     assumptions = ctx.get('assumptions', {})
     if any(r.resp_balance > 0 for r in results) and any(
             assumptions.get(rate) is None
-            for rate in ('resp_eap_taxable_portion', 'resp_eap_tax_rate')):
+            for rate in ('resp_eap_taxable_portion', 'resp_lump_sum_eap_tax_rate')):
+        # Issue #894 review: this check cannot price the terminal RESP without
+        # both EAP terms, so it SKIPS for this trajectory. The skip is NAMED in
+        # the output instead of being a bare `return []`: an unnamed skip is
+        # indistinguishable from a pass, which is the "a check that cannot fail"
+        # defect the registry exists to prevent. The message carries the
+        # objective.py line that emits both keys in a real run, so a caller who
+        # sees this can tell a hand-built ctx from an orphaned rename.
+        missing = [rate for rate in ('resp_eap_taxable_portion',
+                                     'resp_lump_sum_eap_tax_rate')
+                   if assumptions.get(rate) is None]
+        warnings.warn(
+            "estate_value_never_exceeds_pretax_balance_sheet: skipped -- this "
+            f"trajectory holds an RESP balance and ctx['assumptions'] is "
+            f"missing {missing}, so the terminal RESP cannot be priced (pricing "
+            "it at $0 would check a different estate). objective.objective_cfg "
+            "emits both keys for every engine run (#894); a ctx without them "
+            "was hand-built.",
+            stacklevel=2)
         return []
     province = ctx.get('tax_province', 'quebec')
     tol = ctx.get('tolerance', 1.0)

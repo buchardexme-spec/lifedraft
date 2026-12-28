@@ -69,6 +69,23 @@ def config_fields_from_dict(cfg: Dict) -> Dict:
     tax = cfg.get('tax', {}) if isinstance(cfg.get('tax', {}), dict) else {}
 
     start_year = assumptions.get('start_year', 2026)
+
+    # Issue #894: the two RESP EAP terms are checked HERE, at the one seam every
+    # construction passes through (the contract loader AND a hand-built dict), so
+    # no path can hand the engine an under-taxed withdrawal. `eap_taxable_portion`
+    # is the law's 1.0 or it is refused (CRA RC4092 allows no fraction); the
+    # whole-plan lump rate may not fall below what the tax system charges on the
+    # first dollar of taxable income. See
+    # countries.canada.resp_rules.refuse_non_statutory_eap_terms for the reasoning
+    # and the citation, and #502/#565 for the refusal style.
+    resp_eap_taxable_portion = assumptions.get('resp_eap_taxable_portion', 1.0)
+    resp_lump_sum_eap_tax_rate = assumptions.get(
+        'resp_lump_sum_eap_tax_rate', 0.15)
+    from countries.canada.resp_rules import refuse_non_statutory_eap_terms
+    refuse_non_statutory_eap_terms(
+        resp_eap_taxable_portion, resp_lump_sum_eap_tax_rate,
+        tax_year=start_year, province=tax.get('province', 'quebec'))
+
     return dict(
         projection_years=projection_span(
             horizon_age=horizon_age,
@@ -82,8 +99,11 @@ def config_fields_from_dict(cfg: Dict) -> Dict:
         inflation=assumptions.get('inflation', 0.025),
         tfsa_growth=assumptions.get('tfsa_growth', 0.02),
         capital_gains_inclusion=assumptions.get('capital_gains_inclusion', 0.50),
-        resp_eap_tax_rate=assumptions.get('resp_eap_tax_rate', 0.15),
-        resp_eap_taxable_portion=assumptions.get('resp_eap_taxable_portion', 0.60),
+        resp_lump_sum_eap_tax_rate=resp_lump_sum_eap_tax_rate,
+        # Issue #894: absence falls back to the statutory 1.0 (CRA RC4092: the
+        # whole EAP is the beneficiary's income) -- and anything else is refused
+        # above, never coerced into the default.
+        resp_eap_taxable_portion=resp_eap_taxable_portion,
         savings_rate=savings.get('rate', 0.0),  # DP#13: personal data, not a default
         house_value=prop.get('house_value', 0),
         # Issue #963 (epic #956 bite F): absence-safe -- .get(key) with no
@@ -294,6 +314,28 @@ def _refuse_margin_without_facility(config: 'SimulationConfig') -> None:
         )
 
 
+def _refuse_non_statutory_eap_terms(config: 'SimulationConfig') -> None:
+    """Refuse RESP EAP terms this module's READ half would reject (issue #894).
+
+    ``config_to_dict`` writes ``assumptions.resp_eap_taxable_portion`` and
+    ``assumptions.resp_lump_sum_eap_tax_rate`` verbatim, and
+    ``config_fields_from_dict`` REFUSES a taxable portion other than 1.0 and a
+    lump-sum rate below the tax system's floor (CRA RC4092 allows no fraction of
+    an EAP). Exporting such a config would therefore write a document this very
+    module refuses to read back -- the DP#24 inverse property would be false,
+    and the household would hold a saved file that cannot be loaded.
+
+    ``from_dict`` cannot produce the state; only a direct construction, an
+    attribute assignment or ``dataclasses.replace`` can -- exactly the shape
+    ``_refuse_margin_without_facility`` guards for #99.
+    """
+    from countries.canada.resp_rules import refuse_non_statutory_eap_terms
+
+    refuse_non_statutory_eap_terms(
+        config.resp_eap_taxable_portion, config.resp_lump_sum_eap_tax_rate,
+        tax_year=config.start_year, province=getattr(config, 'province', 'quebec'))
+
+
 def config_to_dict(config: 'SimulationConfig') -> Dict:
     """Export ``config`` as a dict matching the input.json schema.
 
@@ -302,9 +344,12 @@ def config_to_dict(config: 'SimulationConfig') -> Dict:
 
     Raises:
         ValueError: ``has_heloc`` is False but ``margin_available`` is not 0
-            (see ``_refuse_margin_without_facility``).
+            (see ``_refuse_margin_without_facility``); or the RESP EAP terms are
+            ones ``config_fields_from_dict`` would refuse, so exporting them
+            would emit a document this module cannot read back (#894).
     """
     _refuse_margin_without_facility(config)
+    _refuse_non_statutory_eap_terms(config)
     return {
         'assumptions': {
             # DP#24: re-emit the horizon rule (when set) alongside the span it
@@ -317,7 +362,7 @@ def config_to_dict(config: 'SimulationConfig') -> Dict:
             'tfsa_growth': config.tfsa_growth,
             'capital_gains_inclusion': config.capital_gains_inclusion,
             'resp_eap_taxable_portion': config.resp_eap_taxable_portion,
-            'resp_eap_tax_rate': config.resp_eap_tax_rate,
+            'resp_lump_sum_eap_tax_rate': config.resp_lump_sum_eap_tax_rate,
             'start_year': config.start_year,
             'non_reg_yield_rate': config.non_reg_yield_rate,
             'frozen_brackets': config.frozen_brackets,
