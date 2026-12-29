@@ -17,6 +17,7 @@ import copy
 import json
 import sys
 import os
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -150,6 +151,43 @@ class RejectionTest(unittest.TestCase):
 
     def _valid(self):
         return _two_generation_subset(_load_example())
+
+    def test_loading_refuses_a_broken_scenario_label(self):
+        # #699: a JSON escape can survive parsing and only fail at report time.
+        doc = self._valid()
+        doc["decisions"]["income"][0]["label"] = "a\ud800"
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "input.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(doc, f)
+            with self.assertRaisesRegex(contract_errors.ContractValidationError,
+                                        "decisions/income/0/label"):
+                ic.load_and_map(path)
+
+    def test_unpaired_surrogates_are_reported_with_other_errors(self):
+        doc = self._valid()
+        doc["decisions"]["income"][0]["label"] = json.loads(r'"a\ud800"')
+        doc["decisions"]["income"][1]["label"] = json.loads(r'"\udfff"')
+        del doc["as_of"]
+        with self.assertRaises(contract_errors.ContractValidationError) as caught:
+            contract_schema.validate_contract(doc)
+        message = str(caught.exception)
+        self.assertIn("decisions/income/0/label: unpaired Unicode surrogate", message)
+        self.assertIn("decisions/income/1/label: unpaired Unicode surrogate", message)
+        self.assertIn("as_of", message)
+
+    def test_unpaired_surrogate_in_a_key_is_printable(self):
+        doc = self._valid()
+        entry = next(iter(doc["provenance"].values()))
+        doc["provenance"]["/broken\ud800"] = entry
+        with self.assertRaises(contract_errors.ContractValidationError) as caught:
+            contract_schema.validate_contract(doc)
+        self.assertIn(br"/broken\ud800", str(caught.exception).encode("utf-8"))
+
+    def test_valid_unicode_in_a_scenario_label_is_accepted(self):
+        doc = self._valid()
+        doc["decisions"]["income"][0]["label"] = json.loads(r'"Caf\u00e9 \ud83d\ude00"')
+        contract_schema.validate_contract(doc)
 
     def test_unknown_top_level_key_is_rejected(self):
         doc = self._valid()
