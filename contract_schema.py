@@ -161,6 +161,26 @@ def get_validator():
     return _VALIDATOR
 
 
+def _unicode_errors(value, path=()):
+    """JSON joins valid surrogate pairs but accepts lone halves (#699).
+
+    Check keys as well as values so every field can be written to a UTF-8 report.
+    """
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            yield jsonschema.ValidationError("unpaired Unicode surrogate", path=path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            child = (*path, key)
+            yield from _unicode_errors(key, child)
+            yield from _unicode_errors(item, child)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _unicode_errors(item, (*path, index))
+
+
 def validate_contract(document: Dict) -> None:
     """Validate ``document`` against the composed target schema.
 
@@ -168,12 +188,15 @@ def validate_contract(document: Dict) -> None:
     first) when invalid. Returns None (no exception) when valid.
     """
     validator = get_validator()
-    errors = sorted(validator.iter_errors(document), key=lambda e: list(e.path))
+    errors = list(validator.iter_errors(document))
+    errors.extend(_unicode_errors(document))
     if errors:
         formatted = "\n".join(
             f"  - {'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}"
-            for e in errors
+            for e in sorted(errors, key=lambda e: list(e.path))
         )
+        # A malformed key can itself be part of an error path.
+        formatted = formatted.encode("utf-8", "backslashreplace").decode("utf-8")
         raise ContractValidationError(
             f"Input contract failed validation ({len(errors)} error"
             f"{'s' if len(errors) != 1 else ''}):\n{formatted}"
